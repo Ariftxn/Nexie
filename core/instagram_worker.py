@@ -11,9 +11,9 @@ EXEC_LOG_FILE = os.path.join(BASE_DIR, "data", "execution_log.json")
 
 
 class InstagramWorker:
-    def __init__(self, delay_min: int = 10, delay_max: int = 16):
+    def __init__(self, delay_min: int = 8, delay_max: int = 14):
         self.pr_core = PRSocialCore()
-        self.delay_min = max(5, delay_min)
+        self.delay_min = max(4, delay_min)
         self.delay_max = max(self.delay_min, delay_max)
         os.makedirs(os.path.dirname(EXEC_LOG_FILE), exist_ok=True)
 
@@ -67,80 +67,156 @@ class InstagramWorker:
                     pass
 
     @staticmethod
-    def _close_any_pr_modal(pr_page):
-        """Menutup popup/modal tugas di PR.social agar kartu berikutnya tidak terhalang."""
-        try:
-            pr_page.keyboard.press("Escape")
-            pr_page.wait_for_timeout(350)
-            pr_page.evaluate(
-                """() => {
-                    const dialogs = document.querySelectorAll('[role="dialog"], [data-state="open"]');
-                    if (!dialogs.length) return;
-                    const closeBtn = Array.from(document.querySelectorAll('[role="dialog"] button, button[aria-label*="close" i], button[aria-label*="tutup" i]'))
-                        .find(b => {
-                            const t = (b.innerText || '').trim().toLowerCase();
-                            return t === '×' || t === 'x' || t === 'tutup' || t === 'close' || b.querySelector('svg');
-                        });
-                    if (closeBtn) closeBtn.click();
-                }"""
-            )
-            pr_page.wait_for_timeout(450)
-        except Exception:
-            pass
+    def _execute_ig_action(ig_page, action: str) -> str:
+        """Menjalankan aksi Follow/Like IG memakai smartClick (Pointer + Mouse events) dari instagram_bot.js."""
+        return ig_page.evaluate(
+            """async (actionType) => {
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    @staticmethod
-    def _execute_ig_action(ig_page, action: str, max_wait_sec: int = 14) -> str:
-        """Menunggu profil/postingan IG selesai dimuat lalu menekan Follow atau Like."""
-        deadline = time.time() + max_wait_sec
-        while time.time() < deadline:
-            res = ig_page.evaluate(
-                """(act) => {
+                function isVisible(el) {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                }
+
+                function smartClick(el) {
+                    if (!el) return;
+                    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    const opts = { bubbles: true, cancelable: true, view: window };
+                    el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                    el.dispatchEvent(new MouseEvent('mousedown', opts));
+                    el.dispatchEvent(new PointerEvent('pointerup', opts));
+                    el.dispatchEvent(new MouseEvent('mouseup', opts));
+                    el.click();
+                }
+
+                for (let i = 0; i < 16; i++) {
+                    await sleep(900);
                     const bodyLow = (document.body.innerText || '').toLowerCase();
                     if (bodyLow.includes("sorry, this page isn't available") || bodyLow.includes("halaman ini tidak tersedia")) {
                         return 'unavailable';
                     }
 
-                    const root = document.querySelector('header, main') || document.body;
-                    const clickables = Array.from(root.querySelectorAll('button, div[role="button"], a[role="button"]'));
+                    const url = window.location.href;
+                    const isPost = /\\/(p|reel|tv)\\//i.test(url) || actionType.toLowerCase() === 'like';
 
-                    if (act === 'Follow') {
-                        for (const el of clickables) {
-                            const rect = el.getBoundingClientRect();
-                            if (rect.width === 0 || rect.height === 0) continue;
-                            const raw = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                            if (raw === 'follow' || raw === 'ikuti' || raw === 'follow back' || raw === 'ikuti balik') {
-                                el.scrollIntoView({ block: 'center' });
-                                el.click();
-                                return 'clicked';
-                            }
-                            if (raw === 'following' || raw === 'mengikuti' || raw === 'requested' || raw === 'diminta') {
-                                return 'already';
-                            }
+                    if (isPost) {
+                        const unlikeSvg = document.querySelector('svg[aria-label="Unlike"], svg[aria-label="Batal Suka"]');
+                        if (unlikeSvg && isVisible(unlikeSvg)) return 'already';
+
+                        const likeSvg = document.querySelector('svg[aria-label="Like"], svg[aria-label="Suka"]');
+                        if (likeSvg && isVisible(likeSvg)) {
+                            smartClick(likeSvg.closest('button, [role="button"]') || likeSvg);
+                            await sleep(1600);
+                            return 'clicked';
                         }
-                    } else if (act === 'Like') {
-                        const likeSvg = document.querySelector('section svg[aria-label="Like"], section svg[aria-label="Suka"], article svg[aria-label="Like"], article svg[aria-label="Suka"]');
-                        if (likeSvg) {
-                            const btn = likeSvg.closest('button, div[role="button"]') || likeSvg.parentElement;
-                            if (btn) {
-                                btn.click();
-                                return 'clicked';
-                            }
-                        }
-                        if (document.querySelector('svg[aria-label="Unlike"], svg[aria-label="Batal Suka"]')) {
-                            return 'already';
+                    } else {
+                        const nodes = Array.from(document.querySelectorAll('button, div[role="button"], span[role="button"]'));
+                        const already = nodes.find((el) => isVisible(el) && /^(Following|Requested|Mengikuti|Diminta)$/i.test((el.innerText || '').trim()));
+                        if (already) return 'already';
+
+                        const followBtn = nodes.find((el) => isVisible(el) && /^(Follow|Ikuti|Follow Back|Ikuti Balik)$/i.test((el.innerText || '').trim()));
+                        if (followBtn) {
+                            smartClick(followBtn);
+                            await sleep(1800);
+                            return 'clicked';
                         }
                     }
-                    return 'loading';
-                }""",
-                action,
-            )
-            if res in ("clicked", "already", "unavailable"):
-                return res
-            time.sleep(0.7)
-        return "not_found"
+                }
+                return 'not_found';
+            }""",
+            action,
+        )
+
+    @staticmethod
+    def _verify_and_advance_pr(pr_page) -> str:
+        """Menekan 'Periksa follow/suka saya', menangani server sibuk, lalu klik 'Tugas berikutnya'."""
+        return pr_page.evaluate(
+            """async () => {
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+                function isVisible(el) {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                }
+
+                function normalizeText(el) {
+                    return (el.innerText || el.textContent || '').replace(/[\\u00A0\\u202F]/g, ' ').replace(/\\s+/g, ' ').trim();
+                }
+
+                function smartClick(el) {
+                    if (!el) return;
+                    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    const opts = { bubbles: true, cancelable: true, view: window };
+                    el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                    el.dispatchEvent(new MouseEvent('mousedown', opts));
+                    el.dispatchEvent(new PointerEvent('pointerup', opts));
+                    el.dispatchEvent(new MouseEvent('mouseup', opts));
+                    el.click();
+                }
+
+                function findClickable(patterns) {
+                    const nodes = document.querySelectorAll('button, a, div[role="button"], span[role="button"], button span, button div');
+                    for (const pat of patterns) {
+                        for (const el of nodes) {
+                            if (!isVisible(el)) continue;
+                            const txt = normalizeText(el);
+                            if (!txt || txt.length > 65) continue;
+                            if (pat.test(txt)) return el.closest('button, a, [role="button"]') || el;
+                        }
+                    }
+                    return null;
+                }
+
+                const verifyBtn = findClickable([
+                    /Periksa follow saya/i,
+                    /Periksa follower saya/i,
+                    /Periksa suka saya/i,
+                    /Periksa like saya/i,
+                    /Periksa tugas saya/i,
+                    /^Periksa$/i,
+                    /^Verify$/i
+                ]);
+
+                if (verifyBtn) {
+                    smartClick(verifyBtn);
+                }
+
+                for (let i = 0; i < 10; i++) {
+                    await sleep(900);
+                    const bodyText = document.body.innerText || '';
+
+                    if (/semua slot sudah terisi|slot terakhir baru saja/i.test(bodyText)) {
+                        const nextBtn = findClickable([/Tugas berikutnya/i, /Next task/i]);
+                        if (nextBtn) smartClick(nextBtn);
+                        return 'slot_full';
+                    }
+
+                    if (/sistem pemeriksaan sedang sibuk|coba beberapa saat lagi/i.test(bodyText)) {
+                        await sleep(1800);
+                        const retryBtn = findClickable([/Periksa lagi/i, /Check again/i]);
+                        if (retryBtn) smartClick(retryBtn);
+                        continue;
+                    }
+
+                    const doneNext = findClickable([/Tugas berikutnya/i, /Next task/i]);
+                    if (doneNext) {
+                        smartClick(doneNext);
+                        await sleep(800);
+                        return 'verified';
+                    }
+                }
+                return verifyBtn ? 'submitted' : 'no_verify_btn';
+            }"""
+        )
 
     def run_batch(self, limit: int = 3, task_type: str = "", sort_by: str = "highest") -> dict:
-        """Menjalankan sejumlah tugas Instagram dari PR.social secara berurutan."""
+        """Menjalankan batch tugas Instagram dari PR.social sampai tahap 'Periksa' & 'Tugas berikutnya'."""
         status = self.check_sessions()
         if not status["pr_logged_in"]:
             self._append_log("ER", "LOCKED", "PR.social belum login", "Jalankan: python main.py login")
@@ -161,7 +237,7 @@ class InstagramWorker:
                 pr_page = self.pr_core._get_pr_page(context, "https://pr.social/tasks")
                 pr_page.bring_to_front()
 
-                # Muat ulang /tasks dari kondisi netral lalu aktifkan filter Instagram tepat satu kali
+                # Muat ulang /tasks dari kondisi awal agar filter ikon Instagram tidak ter-toggle mati
                 pr_page.goto("https://pr.social/tasks", wait_until="domcontentloaded", timeout=0)
                 pr_page.wait_for_timeout(2500)
                 self.pr_core._apply_native_filters(
@@ -172,158 +248,174 @@ class InstagramWorker:
                 )
 
                 for step in range(1, limit + 1):
-                    self._close_any_pr_modal(pr_page)
+                    # 1. Pilih kartu tugas Instagram pertama & klik tombol 'Mulai' jika muncul
+                    prep = pr_page.evaluate(
+                        """async ({ wantedType, skipped }) => {
+                            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-                    clicked_task = pr_page.evaluate(
-                        """({ wantedType, skipped }) => {
-                            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-                            let node;
-                            const seen = new Set();
-
-                            while ((node = walker.nextNode())) {
-                                if (!/tersisa|remaining/i.test(node.nodeValue || '')) continue;
-                                let box = node.parentElement;
-                                for (let i = 0; i < 7 && box && box.parentElement; i++) {
-                                    const t = (box.innerText || '').replace(/\\s+/g, ' ').trim();
-                                    if (t.includes('$') && /ikuti|follow|suka|like|komentar|comment/i.test(t) && t.length <= 340) break;
-                                    box = box.parentElement;
-                                }
-                                if (!box || seen.has(box)) continue;
-                                seen.add(box);
-
-                                const text = (box.innerText || '').replace(/\\s+/g, ' ').trim();
-                                if (skipped.includes(text)) continue;
-
-                                const svgs = Array.from(box.querySelectorAll('svg path'))
-                                    .map(p => (p.getAttribute('d') || '').toLowerCase()).join(' ');
-                                const isIg = /instagram/i.test(text) || svgs.includes('m12 2.163') || svgs.includes('m16 11.37');
-                                if (!isIg) continue;
-
-                                const isFollow = /ikuti|follow/i.test(text);
-                                const isLike = /suka|like/i.test(text);
-                                if (wantedType === 'follow' && !isFollow) continue;
-                                if (wantedType === 'like' && !isLike) continue;
-                                if (!isFollow && !isLike) continue;
-
-                                const innerBtn = box.querySelector('a[href], button, [role="button"]');
-                                const clickTarget = innerBtn || box;
-                                clickTarget.scrollIntoView({ block: 'center' });
-                                clickTarget.click();
-
-                                return {
-                                    found: true,
-                                    text,
-                                    action: isLike ? 'Like' : 'Follow'
-                                };
+                            function isVisible(el) {
+                                if (!el) return false;
+                                const s = window.getComputedStyle(el);
+                                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0;
                             }
-                            return { found: false };
+
+                            function normalizeText(el) {
+                                return (el.innerText || el.textContent || '').replace(/[\\u00A0\\u202F]/g, ' ').replace(/\\s+/g, ' ').trim();
+                            }
+
+                            function smartClick(el) {
+                                if (!el) return;
+                                el.scrollIntoView({ block: 'center', behavior: 'instant' });
+                                const opts = { bubbles: true, cancelable: true, view: window };
+                                el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                                el.dispatchEvent(new MouseEvent('mousedown', opts));
+                                el.dispatchEvent(new PointerEvent('pointerup', opts));
+                                el.dispatchEvent(new MouseEvent('mouseup', opts));
+                                el.click();
+                            }
+
+                            function findStartBtn() {
+                                const nodes = document.querySelectorAll('button, a, div[role="button"], span[role="button"], button span');
+                                for (const el of nodes) {
+                                    if (!isVisible(el)) continue;
+                                    const txt = normalizeText(el);
+                                    if (/^(Mulai|Start)(\\b|\\s|·|$)/i.test(txt) && txt.length < 40) {
+                                        return el.closest('button, a, [role="button"]') || el;
+                                    }
+                                }
+                                return null;
+                            }
+
+                            function findIgLink() {
+                                const links = Array.from(document.querySelectorAll('a[href]')).filter(
+                                    (a) => isVisible(a) && /instagram\\.com\\//i.test(a.href)
+                                );
+                                return links.length ? links[0].href : '';
+                            }
+
+                            let targetUrl = findIgLink();
+                            let summary = '';
+                            let action = wantedType === 'like' ? 'Like' : 'Follow';
+
+                            if (!targetUrl) {
+                                const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                                let node;
+                                const seen = new Set();
+
+                                while ((node = walker.nextNode())) {
+                                    if (!/tersisa|remaining/i.test(node.nodeValue || '')) continue;
+                                    let box = node.parentElement;
+                                    for (let i = 0; i < 7 && box && box.parentElement; i++) {
+                                        const t = normalizeText(box);
+                                        if (t.includes('$') && /ikuti|follow|suka|like|komentar|comment/i.test(t) && t.length <= 340) break;
+                                        box = box.parentElement;
+                                    }
+                                    if (!box || seen.has(box)) continue;
+                                    seen.add(box);
+
+                                    const text = normalizeText(box);
+                                    if (skipped.includes(text)) continue;
+
+                                    const svgs = Array.from(box.querySelectorAll('svg path'))
+                                        .map((p) => (p.getAttribute('d') || '').toLowerCase()).join(' ');
+                                    const isIg = /instagram/i.test(text) || svgs.includes('m12 2.163') || svgs.includes('m16 11.37');
+                                    if (!isIg) continue;
+
+                                    const isFollow = /ikuti|follow/i.test(text);
+                                    const isLike = /suka|like/i.test(text);
+                                    if (wantedType === 'follow' && !isFollow) continue;
+                                    if (wantedType === 'like' && !isLike) continue;
+                                    if (!isFollow && !isLike) continue;
+
+                                    summary = text;
+                                    action = isLike ? 'Like' : 'Follow';
+                                    const clickTarget = box.querySelector('a[href], button, [role="button"]') || box;
+                                    smartClick(clickTarget);
+                                    await sleep(950);
+                                    break;
+                                }
+
+                                if (!summary) return { found: false };
+
+                                const startBtn = findStartBtn();
+                                if (startBtn) {
+                                    smartClick(startBtn);
+                                    await sleep(1100);
+                                }
+                                targetUrl = findIgLink();
+                            }
+
+                            return { found: true, summary, action, targetUrl };
                         }""",
                         {"wantedType": task_type.lower().strip(), "skipped": list(skipped_texts)},
                     )
 
-                    if not clicked_task.get("found"):
+                    if not prep.get("found"):
                         self._append_log("SYS", "EMPTY", "Antrean task Instagram kosong", "Tidak ada task IG tersisa saat ini.")
                         break
 
-                    summary = clicked_task["text"]
-                    action = clicked_task["action"]
+                    summary = prep.get("summary") or "Task Instagram PR.social"
+                    action = prep.get("action") or "Follow"
+                    target_url = prep.get("targetUrl") or ""
+
                     m_usd = re.search(r"\$\s*(\d+(?:\.\d+)?)", summary)
                     payout = float(m_usd.group(1)) if m_usd else 0.0
                     m_user = re.search(r"@([A-Za-z0-9._]+)", summary)
-                    target_username = m_user.group(1) if m_user else ""
+                    if not target_url and m_user and action == "Follow":
+                        target_url = f"https://www.instagram.com/{m_user.group(1)}/"
 
-                    # Jika muncul modal detail di PR.social, klik tautan/tombol buka di dalam modal
-                    pr_page.wait_for_timeout(1200)
-                    if not any("instagram.com" in p.url.lower() for p in context.pages):
-                        pr_page.evaluate(
-                            """() => {
-                                const igLink = document.querySelector('[role="dialog"] a[href*="instagram.com"], a[href*="instagram.com"]');
-                                if (igLink) {
-                                    igLink.click();
-                                    return true;
-                                }
-                                const modalBtns = Array.from(document.querySelectorAll('[role="dialog"] button, [role="dialog"] a, button, a'));
-                                const goBtn = modalBtns.find(b => {
-                                    const rect = b.getBoundingClientRect();
-                                    if (rect.width === 0 || rect.height === 0) return false;
-                                    const t = (b.innerText || '').trim().toLowerCase();
-                                    return ['buka', 'mulai', 'open', 'start', 'buka tautan', 'kerjakan', 'lanjutkan'].includes(t);
-                                });
-                                if (goBtn) {
-                                    goBtn.click();
-                                    return true;
-                                }
-                                return false;
-                            }"""
-                        )
-
-                    ig_page = None
-                    for _ in range(14):
-                        ig_page = next((p for p in context.pages if "instagram.com" in p.url.lower()), None)
-                        if ig_page is not None:
-                            break
-                        time.sleep(0.4)
-
-                    # Fallback: jika modal PR.social sudah terbuka tapi tab IG belum muncul, buka profil @username langsung
-                    if ig_page is None and target_username and action == "Follow":
+                    # 2. Cek apakah tab Instagram sudah terbuka otomatis setelah 'Mulai', atau buka targetUrl
+                    ig_page = next((p for p in context.pages if "instagram.com" in p.url.lower()), None)
+                    if ig_page is None and target_url:
                         ig_page = context.new_page()
-                        ig_page.goto(f"https://www.instagram.com/{target_username}/", wait_until="domcontentloaded", timeout=0)
+                        ig_page.goto(target_url, wait_until="domcontentloaded", timeout=0)
 
                     if ig_page is None:
                         skipped_texts.add(summary)
-                        self._close_any_pr_modal(pr_page)
-                        self._append_log("ER", "SKIP", "Tab Instagram tidak terbuka", summary[:80])
+                        self._append_log("ER", "SKIP", "Link Instagram tidak ditemukan", summary[:80])
                         continue
 
+                    # 3. Eksekusi Follow / Like di Instagram memakai smartClick
                     ig_page.bring_to_front()
-                    ig_result = self._execute_ig_action(ig_page, action, max_wait_sec=14)
+                    ig_result = self._execute_ig_action(ig_page, action)
 
-                    ig_page.wait_for_timeout(2200)
                     try:
                         ig_page.close()
                     except Exception:
                         pass
 
+                    # 4. Kembali ke PR.social -> Klik 'Periksa follow/suka saya' -> Klik 'Tugas berikutnya'
                     pr_page.bring_to_front()
-                    pr_page.wait_for_timeout(1200)
-
-                    # Klik tombol Verifikasi / Periksa di PR.social lalu tutup modal
-                    verified = pr_page.evaluate(
-                        """() => {
-                            const btns = Array.from(document.querySelectorAll('[role="dialog"] button, [role="dialog"] a, button, a'));
-                            for (const b of btns) {
-                                const rect = b.getBoundingClientRect();
-                                if (rect.width === 0 || rect.height === 0) continue;
-                                const t = (b.innerText || '').trim().toLowerCase();
-                                if (['periksa', 'verifikasi', 'cek', 'verify', 'check', 'klaim', 'claim'].includes(t)) {
-                                    b.click();
-                                    return t;
-                                }
-                            }
-                            return '';
-                        }"""
-                    )
-                    pr_page.wait_for_timeout(1200)
-                    self._close_any_pr_modal(pr_page)
+                    pr_page.wait_for_timeout(800)
 
                     if ig_result in ("clicked", "already"):
-                        done_count += 1
-                        total_earned += payout
+                        verify_status = self._verify_and_advance_pr(pr_page)
                         skipped_texts.add(summary)
-                        wait_s = random.randint(self.delay_min, self.delay_max)
-                        self._append_log(
-                            "OK",
-                            "+1",
-                            f"{action} IG ({ig_result}) | Verify='{verified or 'auto'}'",
-                            f"{summary[:62]} • Jeda {wait_s}s",
-                            payout_usd=payout,
-                        )
-                        if step < limit:
-                            time.sleep(wait_s)
+
+                        if verify_status in ("verified", "submitted"):
+                            done_count += 1
+                            total_earned += payout
+                            wait_s = random.randint(self.delay_min, self.delay_max)
+                            self._append_log(
+                                "OK",
+                                "+1",
+                                f"{action} IG ({ig_result}) | PR={verify_status}",
+                                f"{summary[:60]} • Jeda {wait_s}s",
+                                payout_usd=payout,
+                            )
+                            if step < limit:
+                                time.sleep(wait_s)
+                        else:
+                            self._append_log("ER", "SKIP", f"PR.social: {verify_status}", summary[:75])
+                            time.sleep(2)
                     else:
                         skipped_texts.add(summary)
                         self._append_log("ER", "SKIP", f"Status IG: {ig_result}", summary[:75])
-                        time.sleep(3)
+                        pr_page.goto("https://pr.social/tasks", wait_until="domcontentloaded", timeout=0)
+                        pr_page.wait_for_timeout(2000)
+                        self.pr_core._apply_native_filters(pr_page, platform_filter="instagram", task_type=task_type, sort_by=sort_by)
 
                 return {"ok": True, "completed": done_count, "earned_usd": round(total_earned, 4)}
             finally:
